@@ -123,8 +123,8 @@ fun IptvMainScreen(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
     // Saved Playlists State
     var playlists by remember { mutableStateOf(loadPlaylists(prefs)) }
     var activePlaylist by remember { mutableStateOf<SavedPlaylist?>(playlists.firstOrNull()) }
-    var channels by remember { mutableStateOf<List<Channel>>(emptyList()) }
-    var epgMap by remember { mutableStateOf>(emptyMap()) }
+    var channels by remember { mutableStateOf(emptyList<Channel>()) }
+    var epgMap by remember { mutableStateOf(emptyMap<String, String>()) }
     var searchQuery by remember { mutableStateOf("") }
     var statusMessage by remember { mutableStateOf("Playlist add karein ya select karein") }
 
