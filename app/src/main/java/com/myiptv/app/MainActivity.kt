@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -150,12 +151,12 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
             statusMessage = "Koi playlist select nahi hai"
             return@LaunchedEffect
         }
-        statusMessage = "Channels load ho rahe hain..."
+        statusMessage = "Loading..."
         allChannels = withContext(Dispatchers.IO) {
             val rawM3u = if (pl.localContent.isNotBlank()) pl.localContent else fetchTextFromUrl(pl.url)
             parseM3u(rawM3u)
         }
-        statusMessage = if (allChannels.isEmpty()) "Koi channel nahi mila" else "${allChannels.size} channels loaded"
+        statusMessage = if (allChannels.isEmpty()) "0 channels" else "${allChannels.size} channels"
 
         if (pl.epgUrl.isNotBlank()) {
             epgMap = withContext(Dispatchers.IO) {
@@ -191,6 +192,7 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
             playlists = playlists,
             activePlaylist = activePlaylist,
             allChannels = allChannels,
+            epgMap = epgMap,
             favoriteUrls = favoriteUrls,
             statusMessage = statusMessage,
             onSelectPlaylist = { activePlaylist = it },
@@ -225,7 +227,7 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
 }
 
 // =========================================================================
-// SCREEN 1: HOME MANAGER (Playlists, Categories, Favorites, M3U Export, Recordings)
+// SCREEN 1: HOME MANAGER (Filter Chips for All / Favorites / Categories + 10+ Channels Open)
 // =========================================================================
 @Composable
 fun HomeManagerScreen(
@@ -234,6 +236,7 @@ fun HomeManagerScreen(
     playlists: List<SavedPlaylist>,
     activePlaylist: SavedPlaylist?,
     allChannels: List<Channel>,
+    epgMap: Map<String, String>,
     favoriteUrls: Set<String>,
     statusMessage: String,
     onSelectPlaylist: (SavedPlaylist) -> Unit,
@@ -243,262 +246,277 @@ fun HomeManagerScreen(
     onOpenPlayer: (List<Channel>, String, Int) -> Unit
 ) {
     val context = LocalContext.current
-    var selectedTab by remember { mutableIntStateOf(0) }
     var showAddDialog by remember { mutableStateOf(false) }
-    var searchCategory by remember { mutableStateOf("") }
-    var recordings by remember { mutableStateOf(loadRecordingFiles(context)) }
+    var selectedChip by remember { mutableStateOf("ALL") }
+    var searchQuery by remember { mutableStateOf("") }
 
-    val categories = remember(allChannels, searchCategory) {
-        allChannels.groupBy { it.group.ifBlank { "General" } }
-            .toList()
-            .filter { searchCategory.isBlank() || it.first.contains(searchCategory, ignoreCase = true) }
-            .sortedBy { it.first }
+    // Reset selected chip when playlist changes
+    LaunchedEffect(activePlaylist?.id) {
+        selectedChip = "ALL"
+        searchQuery = ""
     }
 
-    val favoriteChannels = remember(allChannels, favoriteUrls) {
-        allChannels.filter { favoriteUrls.contains(it.url) }
+    val categoryNames = remember(allChannels) {
+        allChannels.map { it.group.ifBlank { "General" } }.distinct().sorted()
+    }
+
+    val favoriteCount = remember(allChannels, favoriteUrls) {
+        allChannels.count { favoriteUrls.contains(it.url) }
+    }
+
+    // Channels matching selected chip (ALL / FAVORITES / Category)
+    val chipChannels = remember(allChannels, selectedChip, favoriteUrls) {
+        when (selectedChip) {
+            "ALL" -> allChannels
+            "FAVORITES" -> allChannels.filter { favoriteUrls.contains(it.url) }
+            else -> allChannels.filter { it.group.ifBlank { "General" } == selectedChip }
+        }
+    }
+
+    // Channels matching search query
+    val displayedChannels = remember(chipChannels, searchQuery) {
+        if (searchQuery.isBlank()) chipChannels
+        else chipChannels.filter {
+            it.name.contains(searchQuery, ignoreCase = true) ||
+                it.group.contains(searchQuery, ignoreCase = true)
+        }
+    }
+
+    val currentChipTitle = when (selectedChip) {
+        "ALL" -> activePlaylist?.name ?: "All Channels"
+        "FAVORITES" -> "Favorites"
+        else -> selectedChip
     }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        // Top Header
+        // 1. Slim Top Header (44dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .height(44.dp)
                 .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Default.Tv, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(8.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text("My IPTV Pro", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                Text(statusMessage, fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+            Icon(Icons.Default.Tv, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("My IPTV Pro", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Spacer(Modifier.width(6.dp))
+            Text("($statusMessage)", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f), maxLines = 1)
+            IconButton(onClick = { showAddDialog = true }, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.AddCircle, contentDescription = "Add M3U", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
             }
-            FilledTonalButton(
-                onClick = { showAddDialog = true },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-            ) {
-                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Add M3U", fontSize = 12.sp)
-            }
-            IconButton(onClick = onToggleTheme) {
-                Icon(if (isDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode, contentDescription = "Theme")
+            IconButton(onClick = onToggleTheme, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    if (isDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                    contentDescription = "Theme",
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
 
-        // Saved Playlists Strip
+        // 2. Slim Saved Playlists Strip (36dp)
         if (playlists.isNotEmpty()) {
             LazyRow(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 items(playlists) { pl ->
                     val isSelected = pl.id == activePlaylist?.id
                     InputChip(
                         selected = isSelected,
                         onClick = { onSelectPlaylist(pl) },
-                        label = { Text(pl.name, maxLines = 1) },
+                        modifier = Modifier.height(30.dp),
+                        label = { Text(pl.name, fontSize = 12.sp, maxLines = 1) },
                         trailingIcon = {
                             Icon(
                                 Icons.Default.Close,
                                 contentDescription = "Delete",
-                                modifier = Modifier.size(16.dp).clickable { onDeletePlaylist(pl) }
+                                modifier = Modifier.size(14.dp).clickable { onDeletePlaylist(pl) }
                             )
                         }
                     )
                 }
             }
         } else {
-            Card(
-                modifier = Modifier.fillMaxWidth().padding(12.dp).clickable { showAddDialog = true },
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f))
-            ) {
-                Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.PlaylistAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(10.dp))
-                    Text("Shuru karne ke liye apni pehli M3U Playlist add karein", fontWeight = FontWeight.Medium)
-                }
-            }
-        }
-
-        // Quick Action Row: Open All Channels + Export All
-        if (allChannels.isNotEmpty()) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f), RoundedCornerShape(8.dp))
+                    .clickable { showAddDialog = true }
+                    .padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Button(
-                    onClick = { onOpenPlayer(allChannels, activePlaylist?.name ?: "All Channels", 0) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Icon(Icons.Default.PlayCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Play All (${allChannels.size})", fontSize = 13.sp)
-                }
-                OutlinedButton(
-                    onClick = {
-                        val msg = exportM3uToDownloads(context, "${activePlaylist?.name ?: "Playlist"}_All", allChannels)
-                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                    },
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Save M3U", fontSize = 12.sp)
-                }
+                Icon(Icons.Default.PlaylistAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("Shuru karne ke liye M3U Playlist add karein (+)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
             }
         }
 
-        // Tabs: Categories | Favorites | Recordings
-        TabRow(selectedTabIndex = selectedTab) {
-            Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Categories (${categories.size})", fontSize = 12.sp) })
-            Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Favorites (${favoriteChannels.size})", fontSize = 12.sp) })
-            Tab(selected = selectedTab == 2, onClick = {
-                selectedTab = 2
-                recordings = loadRecordingFiles(context)
-            }, text = { Text("Recordings", fontSize = 12.sp) })
-        }
-
-        when (selectedTab) {
-            0 -> {
-                // Categories Tab
-                OutlinedTextField(
-                    value = searchCategory,
-                    onValueChange = { searchCategory = it },
-                    placeholder = { Text("Category search karein...", fontSize = 13.sp) },
-                    singleLine = true,
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(10.dp)
+        // 3. Filter Chips Row: All | Favorites | Categories (36dp)
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            item {
+                FilterChip(
+                    selected = selectedChip == "ALL",
+                    onClick = { selectedChip = "ALL" },
+                    modifier = Modifier.height(30.dp),
+                    label = { Text("All (${allChannels.size})", fontSize = 12.sp) }
                 )
+            }
+            item {
+                FilterChip(
+                    selected = selectedChip == "FAVORITES",
+                    onClick = { selectedChip = "FAVORITES" },
+                    modifier = Modifier.height(30.dp),
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Favorite,
+                            contentDescription = null,
+                            tint = if (selectedChip == "FAVORITES") Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                    },
+                    label = { Text("Favorites ($favoriteCount)", fontSize = 12.sp) }
+                )
+            }
+            items(categoryNames) { cat ->
+                FilterChip(
+                    selected = selectedChip == cat,
+                    onClick = { selectedChip = cat },
+                    modifier = Modifier.height(30.dp),
+                    label = { Text(cat, fontSize = 12.sp, maxLines = 1) }
+                )
+            }
+        }
 
-                LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    items(categories) { (catName, catChannels) ->
-                        Card(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                                .clickable { onOpenPlayer(catChannels, catName, 0) },
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(catName, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("${catChannels.size} channels", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
-                                }
-                                // Download Category as M3U
-                                IconButton(onClick = {
-                                    val msg = exportM3uToDownloads(context, catName, catChannels)
-                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                }) {
-                                    Icon(Icons.Default.Download, contentDescription = "Download Category M3U", tint = MaterialTheme.colorScheme.primary)
-                                }
-                                Icon(Icons.Default.ChevronRight, contentDescription = null)
-                            }
+        // 4. Compact Search Bar + Download Current Chip as M3U Button (38dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(34.dp)
+                    .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(6.dp))
+                BasicTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp),
+                    modifier = Modifier.weight(1f),
+                    decorationBox = { innerTextField ->
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                "Search in $currentChipTitle (${displayedChannels.size})...",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
+                        innerTextField()
                     }
+                )
+                if (searchQuery.isNotEmpty()) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Clear",
+                        modifier = Modifier.size(16.dp).clickable { searchQuery = "" }
+                    )
                 }
             }
 
-            1 -> {
-                // Favorites Tab
-                if (favoriteChannels.isNotEmpty()) {
+            // Download M3U button for active chip (Category / Favorites / All)
+            FilledTonalButton(
+                onClick = {
+                    val msg = exportM3uToDownloads(context, currentChipTitle, displayedChannels)
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                },
+                modifier = Modifier.height(34.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Icon(Icons.Default.Download, contentDescription = "Save M3U", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("M3U", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        HorizontalDivider(thickness = 0.6.dp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f))
+
+        // 5. Open Compact Channel List (Easily shows 10-13 channels at once)
+        if (displayedChannels.isEmpty()) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = if (selectedChip == "FAVORITES") "Abhi koi Favorite channel nahi hai.\nChannel ke aage ❤️ dabakar add karein."
+                    else "Koi channel nahi mila",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                )
+            }
+        } else {
+            LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                itemsIndexed(displayedChannels) { idx, channel ->
+                    val isFav = favoriteUrls.contains(channel.url)
+                    val epgNow = epgMap[channel.tvgId] ?: epgMap[channel.name]
+
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenPlayer(displayedChannels, currentChipTitle, idx) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Button(
-                            onClick = { onOpenPlayer(favoriteChannels, "Favorites", 0) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null)
-                            Spacer(Modifier.width(4.dp))
-                            Text("Play Favorites")
+                        Text(
+                            text = "${idx + 1}",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.width(28.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = channel.name,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val subtitle = if (!epgNow.isNullOrBlank()) "${channel.group} • $epgNow" else channel.group
+                            Text(
+                                text = subtitle,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        FilledTonalButton(
-                            onClick = {
-                                val msg = exportM3uToDownloads(context, "My_Favorites", favoriteChannels)
-                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                            }
-                        ) {
-                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Download M3U", fontSize = 12.sp)
-                        }
-                    }
-                }
-
-                if (favoriteChannels.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Abhi koi Favorite channel nahi hai.\nPlayer me ❤️ dabakar add karein.", fontSize = 14.sp)
-                    }
-                } else {
-                    LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        itemsIndexed(favoriteChannels) { idx, ch ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onOpenPlayer(favoriteChannels, "Favorites", idx) }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(ch.name, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                                    Text(ch.group, fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
-                                }
-                                IconButton(onClick = { onToggleFavorite(ch.url) }) {
-                                    Icon(Icons.Default.Favorite, contentDescription = "Remove Favorite", tint = Color(0xFFEF4444))
-                                }
-                            }
-                            HorizontalDivider(thickness = 0.5.dp)
+                        IconButton(onClick = { onToggleFavorite(channel.url) }, modifier = Modifier.size(28.dp)) {
+                            Icon(
+                                if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                contentDescription = "Fav",
+                                tint = if (isFav) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
                     }
-                }
-            }
-
-            2 -> {
-                // Recordings Tab
-                if (recordings.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Abhi koi recording nahi hai.\nPlayer me REC button dabakar record karein.", fontSize = 14.sp)
-                    }
-                } else {
-                    LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        items(recordings) { file ->
-                            val sizeMb = String.format(Locale.US, "%.1f MB", file.length() / (1024f * 1024f))
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        val recChannel = Channel(name = file.name, url = Uri.fromFile(file).toString(), group = "Recording")
-                                        onOpenPlayer(listOf(recChannel), "Recording", 0)
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.VideoFile, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(file.name, fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(sizeMb, fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
-                                }
-                                IconButton(onClick = {
-                                    file.delete()
-                                    recordings = loadRecordingFiles(context)
-                                }) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color.Red)
-                                }
-                            }
-                            HorizontalDivider(thickness = 0.5.dp)
-                        }
-                    }
+                    HorizontalDivider(thickness = 0.4.dp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
                 }
             }
         }
@@ -516,7 +534,7 @@ fun HomeManagerScreen(
 }
 
 // =========================================================================
-// SCREEN 2: COMPACT PLAYER (Fullscreen + Swipe Gestures + Recording + 6+ Channels Visible)
+// SCREEN 2: COMPACT PLAYER (Fullscreen + Swipe Gestures + Recording + Compact List)
 // =========================================================================
 @OptIn(UnstableApi::class)
 @Composable
@@ -648,7 +666,6 @@ fun PlayerScreen(
         recordingSeconds = 0
         Toast.makeText(context, "Recording shuru ho gayi...", Toast.LENGTH_SHORT).show()
 
-        // Timer coroutine
         scope.launch {
             while (isRecording) {
                 delay(1000)
@@ -656,14 +673,13 @@ fun PlayerScreen(
             }
         }
 
-        // Stream recorder coroutine
         recordingJob = scope.launch(Dispatchers.IO) {
             val savedFile = recordLiveStream(context, ch.name, ch.url, recordingFlag)
             withContext(Dispatchers.Main) {
                 isRecording = false
                 if (savedFile != null && savedFile.length() > 0) {
                     copyRecordingToDownloads(context, savedFile)
-                    Toast.makeText(context, "Saved: ${savedFile.name}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "Downloads/MyIPTV_Recordings/${savedFile.name}", Toast.LENGTH_LONG).show()
                 } else {
                     Toast.makeText(context, "Recording fail hui (stream unsupported)", Toast.LENGTH_SHORT).show()
                 }
@@ -681,12 +697,10 @@ fun PlayerScreen(
         }
     }
 
-    // Play initial channel
     LaunchedEffect(Unit) {
         playAt(initialIndex)
     }
 
-    // Handle hardware Back button
     BackHandler {
         if (isFullscreen) {
             setFullscreen(false)
@@ -730,17 +744,16 @@ fun PlayerScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        // Compact Top Bar (Hidden in Fullscreen)
         if (!isFullscreen) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(40.dp)
+                    .height(38.dp)
                     .background(MaterialTheme.colorScheme.surface)
                     .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = { stopRecording(); onBack() }, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = { stopRecording(); onBack() }, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Default.ArrowBack, contentDescription = "Back", modifier = Modifier.size(20.dp))
                 }
                 Text(
@@ -751,7 +764,7 @@ fun PlayerScreen(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f).padding(start = 4.dp)
                 )
-                IconButton(onClick = onToggleTheme, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = onToggleTheme, modifier = Modifier.size(32.dp)) {
                     Icon(
                         if (isDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
                         contentDescription = "Theme",
@@ -766,7 +779,7 @@ fun PlayerScreen(
             modifier = if (isFullscreen) {
                 Modifier.fillMaxSize().background(Color.Black)
             } else {
-                Modifier.fillMaxWidth().height(195.dp).background(Color.Black)
+                Modifier.fillMaxWidth().height(190.dp).background(Color.Black)
             }
                 .pointerInput(Unit) {
                     detectTapGestures(
@@ -800,7 +813,7 @@ fun PlayerScreen(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Top Channel + EPG Overlay
+            // Top Channel + EPG + REC Indicator
             if (showOverlayControls && currentChannel != null) {
                 val epgNow = epgMap[currentChannel.tvgId] ?: epgMap[currentChannel.name]
                 Row(
@@ -833,7 +846,7 @@ fun PlayerScreen(
                 }
             }
 
-            // Gesture HUD (Brightness / Volume indicator)
+            // Gesture HUD
             gestureHudText?.let { hud ->
                 Box(
                     modifier = Modifier
@@ -845,7 +858,7 @@ fun PlayerScreen(
                 }
             }
 
-            // Fullscreen Overlay Controls Bar
+            // Fullscreen Controls Overlay
             if (isFullscreen && showOverlayControls) {
                 Row(
                     modifier = Modifier
@@ -885,29 +898,27 @@ fun PlayerScreen(
             }
         }
 
-        // Portrait Controls + Compact Channel List (At least 6-8 channels visible)
         if (!isFullscreen) {
-            // Single Compact Controls Row
             Surface(tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().height(38.dp),
+                        modifier = Modifier.fillMaxWidth().height(36.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        IconButton(onClick = { if (currentIndex > 0) playAt(currentIndex - 1) }, modifier = Modifier.size(34.dp)) {
+                        IconButton(onClick = { if (currentIndex > 0) playAt(currentIndex - 1) }, modifier = Modifier.size(32.dp)) {
                             Icon(Icons.Default.SkipPrevious, contentDescription = "Prev", modifier = Modifier.size(22.dp))
                         }
                         FilledIconButton(
                             onClick = { if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play() },
-                            modifier = Modifier.size(34.dp)
+                            modifier = Modifier.size(32.dp)
                         ) {
                             Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = "Play", modifier = Modifier.size(20.dp))
                         }
-                        IconButton(onClick = { if (currentIndex < channels.lastIndex) playAt(currentIndex + 1) }, modifier = Modifier.size(34.dp)) {
+                        IconButton(onClick = { if (currentIndex < channels.lastIndex) playAt(currentIndex + 1) }, modifier = Modifier.size(32.dp)) {
                             Icon(Icons.Default.SkipNext, contentDescription = "Next", modifier = Modifier.size(22.dp))
                         }
-                        IconButton(onClick = { toggleRecording() }, modifier = Modifier.size(34.dp)) {
+                        IconButton(onClick = { toggleRecording() }, modifier = Modifier.size(32.dp)) {
                             Icon(
                                 if (isRecording) Icons.Default.StopCircle else Icons.Default.FiberManualRecord,
                                 contentDescription = "Record",
@@ -915,15 +926,15 @@ fun PlayerScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                         }
-                        IconButton(onClick = { showAudioDialog = true }, modifier = Modifier.size(34.dp)) {
+                        IconButton(onClick = { showAudioDialog = true }, modifier = Modifier.size(32.dp)) {
                             Icon(Icons.Default.Audiotrack, contentDescription = "Audio", modifier = Modifier.size(20.dp))
                         }
-                        IconButton(onClick = { showQualityDialog = true }, modifier = Modifier.size(34.dp)) {
+                        IconButton(onClick = { showQualityDialog = true }, modifier = Modifier.size(32.dp)) {
                             Icon(Icons.Default.HighQuality, contentDescription = "Quality", modifier = Modifier.size(20.dp))
                         }
                         IconButton(
                             onClick = { currentChannel?.url?.let { onToggleFavorite(it) } },
-                            modifier = Modifier.size(34.dp)
+                            modifier = Modifier.size(32.dp)
                         ) {
                             Icon(
                                 if (isCurrentFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
@@ -932,14 +943,14 @@ fun PlayerScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                         }
-                        IconButton(onClick = { setFullscreen(true) }, modifier = Modifier.size(34.dp)) {
+                        IconButton(onClick = { setFullscreen(true) }, modifier = Modifier.size(32.dp)) {
                             Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen", modifier = Modifier.size(22.dp))
                         }
                     }
 
                     // Slim Volume 0-200% Bar
                     Row(
-                        modifier = Modifier.fillMaxWidth().height(26.dp).padding(horizontal = 4.dp),
+                        modifier = Modifier.fillMaxWidth().height(24.dp).padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
@@ -968,19 +979,19 @@ fun PlayerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
                     .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(8.dp))
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(6.dp))
-                androidx.compose.foundation.text.BasicTextField(
+                BasicTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp),
-                    modifier = Modifier.weight(1f).padding(vertical = 4.dp),
+                    modifier = Modifier.weight(1f).padding(vertical = 2.dp),
                     decorationBox = { innerTextField ->
                         if (searchQuery.isEmpty()) {
                             Text("Channel search karein...", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
@@ -997,7 +1008,7 @@ fun PlayerScreen(
                 }
             }
 
-            // Compact Channel List (Easily shows 6-8+ channels)
+            // Compact Channel List
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 itemsIndexed(filteredChannels) { _, channel ->
                     val actualIndex = channels.indexOf(channel)
@@ -1013,7 +1024,7 @@ fun PlayerScreen(
                                 else Color.Transparent
                             )
                             .clickable { playAt(actualIndex) }
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
@@ -1034,16 +1045,16 @@ fun PlayerScreen(
                                 Text(epgNow, fontSize = 10.sp, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        IconButton(onClick = { onToggleFavorite(channel.url) }, modifier = Modifier.size(30.dp)) {
+                        IconButton(onClick = { onToggleFavorite(channel.url) }, modifier = Modifier.size(28.dp)) {
                             Icon(
                                 if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                                 contentDescription = "Fav",
-                                tint = if (isFav) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                                tint = if (isFav) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
                                 modifier = Modifier.size(18.dp)
                             )
                         }
                     }
-                    HorizontalDivider(thickness = 0.4.dp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f))
+                    HorizontalDivider(thickness = 0.4.dp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
                 }
             }
         }
@@ -1215,12 +1226,6 @@ fun exportM3uToDownloads(context: Context, baseName: String, channels: List<Chan
     } catch (e: Exception) {
         "Export Error: ${e.message}"
     }
-}
-
-fun loadRecordingFiles(context: Context): List<File> {
-    val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: return emptyList()
-    return dir.listFiles()?.filter { it.isFile && it.name.endsWith(".ts") }
-        ?.sortedByDescending { it.lastModified() } ?: emptyList()
 }
 
 fun copyRecordingToDownloads(context: Context, sourceFile: File) {
