@@ -35,8 +35,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +56,8 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -84,7 +88,8 @@ data class Channel(
     val name: String,
     val url: String,
     val group: String = "General",
-    val tvgId: String = ""
+    val tvgId: String = "",
+    val logoUrl: String = ""
 )
 
 data class TrackOption(
@@ -227,7 +232,45 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
 }
 
 // =========================================================================
-// SCREEN 1: HOME MANAGER (Filter Chips for All / Favorites / Categories + 10+ Channels Open)
+// REUSABLE CHANNEL LOGO BOX
+// =========================================================================
+@Composable
+fun ChannelLogo(logoUrl: String, channelName: String) {
+    val context = LocalContext.current
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)),
+        contentAlignment = Alignment.Center
+    ) {
+        // Fallback TV icon (Agar logo na ho ya fail ho jaye)
+        Icon(
+            imageVector = Icons.Default.LiveTv,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+            modifier = Modifier.size(18.dp)
+        )
+
+        if (logoUrl.isNotBlank()) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(logoUrl)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = channelName,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(2.dp)
+            )
+        }
+    }
+}
+
+// =========================================================================
+// SCREEN 1: HOME MANAGER (Filter Chips + Open Channel List with Logos)
 // =========================================================================
 @Composable
 fun HomeManagerScreen(
@@ -250,7 +293,6 @@ fun HomeManagerScreen(
     var selectedChip by remember { mutableStateOf("ALL") }
     var searchQuery by remember { mutableStateOf("") }
 
-    // Reset selected chip when playlist changes
     LaunchedEffect(activePlaylist?.id) {
         selectedChip = "ALL"
         searchQuery = ""
@@ -264,7 +306,6 @@ fun HomeManagerScreen(
         allChannels.count { favoriteUrls.contains(it.url) }
     }
 
-    // Channels matching selected chip (ALL / FAVORITES / Category)
     val chipChannels = remember(allChannels, selectedChip, favoriteUrls) {
         when (selectedChip) {
             "ALL" -> allChannels
@@ -273,7 +314,6 @@ fun HomeManagerScreen(
         }
     }
 
-    // Channels matching search query
     val displayedChannels = remember(chipChannels, searchQuery) {
         if (searchQuery.isBlank()) chipChannels
         else chipChannels.filter {
@@ -289,7 +329,7 @@ fun HomeManagerScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        // 1. Slim Top Header (44dp)
+        // 1. Slim Top Header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -315,7 +355,7 @@ fun HomeManagerScreen(
             }
         }
 
-        // 2. Slim Saved Playlists Strip (36dp)
+        // 2. Saved Playlists Strip
         if (playlists.isNotEmpty()) {
             LazyRow(
                 modifier = Modifier
@@ -356,7 +396,7 @@ fun HomeManagerScreen(
             }
         }
 
-        // 3. Filter Chips Row: All | Favorites | Categories (36dp)
+        // 3. Filter Chips Row: All | Favorites | Categories
         LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
@@ -397,7 +437,7 @@ fun HomeManagerScreen(
             }
         }
 
-        // 4. Compact Search Bar + Download Current Chip as M3U Button (38dp)
+        // 4. Compact Search Bar + Download Current Chip as M3U
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -443,7 +483,6 @@ fun HomeManagerScreen(
                 }
             }
 
-            // Download M3U button for active chip (Category / Favorites / All)
             FilledTonalButton(
                 onClick = {
                     val msg = exportM3uToDownloads(context, currentChipTitle, displayedChannels)
@@ -461,7 +500,7 @@ fun HomeManagerScreen(
 
         HorizontalDivider(thickness = 0.6.dp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f))
 
-        // 5. Open Compact Channel List (Easily shows 10-13 channels at once)
+        // 5. Open Compact Channel List with Logos
         if (displayedChannels.isEmpty()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Text(
@@ -481,15 +520,11 @@ fun HomeManagerScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onOpenPlayer(displayedChannels, currentChipTitle, idx) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "${idx + 1}",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.width(28.dp)
-                        )
+                        ChannelLogo(logoUrl = channel.logoUrl, channelName = channel.name)
+                        Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = channel.name,
@@ -534,7 +569,7 @@ fun HomeManagerScreen(
 }
 
 // =========================================================================
-// SCREEN 2: COMPACT PLAYER (Fullscreen + Swipe Gestures + Recording + Compact List)
+// SCREEN 2: COMPACT PLAYER (Fullscreen + Swipe Gestures + Recording + Logos)
 // =========================================================================
 @OptIn(UnstableApi::class)
 @Composable
@@ -774,7 +809,7 @@ fun PlayerScreen(
             }
         }
 
-        // Video Player Box with Swipe Gestures (Left = Brightness, Right = Volume 0-200%)
+        // Video Player Box with Swipe Gestures
         Box(
             modifier = if (isFullscreen) {
                 Modifier.fillMaxSize().background(Color.Black)
@@ -1008,7 +1043,7 @@ fun PlayerScreen(
                 }
             }
 
-            // Compact Channel List
+            // Compact Channel List with Logos
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 itemsIndexed(filteredChannels) { _, channel ->
                     val actualIndex = channels.indexOf(channel)
@@ -1024,15 +1059,11 @@ fun PlayerScreen(
                                 else Color.Transparent
                             )
                             .clickable { playAt(actualIndex) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "${actualIndex + 1}",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.width(26.dp)
-                        )
+                        ChannelLogo(logoUrl = channel.logoUrl, channelName = channel.name)
+                        Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = channel.name,
@@ -1198,7 +1229,7 @@ fun exportM3uToDownloads(context: Context, baseName: String, channels: List<Chan
 
     val sb = StringBuilder("#EXTM3U\n")
     channels.forEach { ch ->
-        sb.append("#EXTINF:-1 tvg-id=\"${ch.tvgId}\" group-title=\"${ch.group}\",${ch.name}\n")
+        sb.append("#EXTINF:-1 tvg-id=\"${ch.tvgId}\" tvg-logo=\"${ch.logoUrl}\" group-title=\"${ch.group}\",${ch.name}\n")
         sb.append("${ch.url}\n")
     }
     val contentBytes = sb.toString().toByteArray(Charsets.UTF_8)
@@ -1337,15 +1368,29 @@ fun parseM3u(content: String): List<Channel> {
     var currentName = "Unknown Channel"
     var currentGroup = "General"
     var currentTvgId = ""
+    var currentLogo = ""
 
     for (rawLine in lines) {
         val line = rawLine.trim()
         if (line.startsWith("#EXTINF")) {
             currentTvgId = Regex("""tvg-id="([^"]*)"""").find(line)?.groupValues?.get(1) ?: ""
+            currentLogo = Regex("""tvg-logo="([^"]*)"""").find(line)?.groupValues?.get(1) ?: ""
             currentGroup = Regex("""group-title="([^"]*)"""").find(line)?.groupValues?.get(1) ?: "General"
             currentName = line.substringAfterLast(",", "Unknown Channel").trim()
         } else if (line.isNotEmpty() && !line.startsWith("#")) {
-            list.add(Channel(name = currentName, url = line, group = currentGroup, tvgId = currentTvgId))
+            list.add(
+                Channel(
+                    name = currentName,
+                    url = line,
+                    group = currentGroup,
+                    tvgId = currentTvgId,
+                    logoUrl = currentLogo
+                )
+            )
+            currentName = "Unknown Channel"
+            currentGroup = "General"
+            currentTvgId = ""
+            currentLogo = ""
         }
     }
     return list
