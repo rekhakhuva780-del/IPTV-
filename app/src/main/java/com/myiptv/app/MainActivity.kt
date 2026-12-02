@@ -141,7 +141,11 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
     var activePlaylist by remember { mutableStateOf<SavedPlaylist?>(playlists.firstOrNull()) }
     var allChannels by remember { mutableStateOf(emptyList<Channel>()) }
     var epgMap by remember { mutableStateOf(emptyMap<String, String>()) }
-    var favoriteUrls by remember { mutableStateOf(loadFavorites(prefs)) }
+
+    // Permanent Global Favorites (Playlist change hone par bhi nahi hatenge)
+    var favoriteChannels by remember { mutableStateOf(loadFavoriteChannels(prefs)) }
+    val favoriteUrls = remember(favoriteChannels) { favoriteChannels.map { it.url }.toSet() }
+
     var statusMessage by remember { mutableStateOf("Playlist add karein") }
 
     // Player launch state
@@ -173,10 +177,15 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
         }
     }
 
-    fun toggleFavorite(url: String) {
-        val updated = if (favoriteUrls.contains(url)) favoriteUrls - url else favoriteUrls + url
-        favoriteUrls = updated
-        saveFavorites(prefs, updated)
+    fun toggleFavorite(channel: Channel) {
+        val exists = favoriteChannels.any { it.url == channel.url }
+        val updated = if (exists) {
+            favoriteChannels.filterNot { it.url == channel.url }
+        } else {
+            favoriteChannels + channel
+        }
+        favoriteChannels = updated
+        saveFavoriteChannels(prefs, updated)
     }
 
     fun openPlayer(list: List<Channel>, title: String, startIndex: Int = 0) {
@@ -197,8 +206,9 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
             playlists = playlists,
             activePlaylist = activePlaylist,
             allChannels = allChannels,
-            epgMap = epgMap,
+            favoriteChannels = favoriteChannels,
             favoriteUrls = favoriteUrls,
+            epgMap = epgMap,
             statusMessage = statusMessage,
             onSelectPlaylist = { activePlaylist = it },
             onAddPlaylist = { newPl ->
@@ -244,7 +254,6 @@ fun ChannelLogo(logoUrl: String, channelName: String) {
             .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)),
         contentAlignment = Alignment.Center
     ) {
-        // Fallback TV icon (Agar logo na ho ya fail ho jaye)
         Icon(
             imageVector = Icons.Default.LiveTv,
             contentDescription = null,
@@ -270,7 +279,7 @@ fun ChannelLogo(logoUrl: String, channelName: String) {
 }
 
 // =========================================================================
-// SCREEN 1: HOME MANAGER (Filter Chips + Open Channel List with Logos)
+// SCREEN 1: HOME MANAGER (Permanent Favorites + Filter Chips + Logos)
 // =========================================================================
 @Composable
 fun HomeManagerScreen(
@@ -279,13 +288,14 @@ fun HomeManagerScreen(
     playlists: List<SavedPlaylist>,
     activePlaylist: SavedPlaylist?,
     allChannels: List<Channel>,
-    epgMap: Map<String, String>,
+    favoriteChannels: List<Channel>,
     favoriteUrls: Set<String>,
+    epgMap: Map<String, String>,
     statusMessage: String,
     onSelectPlaylist: (SavedPlaylist) -> Unit,
     onAddPlaylist: (SavedPlaylist) -> Unit,
     onDeletePlaylist: (SavedPlaylist) -> Unit,
-    onToggleFavorite: (String) -> Unit,
+    onToggleFavorite: (Channel) -> Unit,
     onOpenPlayer: (List<Channel>, String, Int) -> Unit
 ) {
     val context = LocalContext.current
@@ -293,8 +303,12 @@ fun HomeManagerScreen(
     var selectedChip by remember { mutableStateOf("ALL") }
     var searchQuery by remember { mutableStateOf("") }
 
+    // Playlist badalne par agar koi category select thi to ALL par reset karein,
+    // lekin agar FAVORITES khula hai to wahi rehne dein
     LaunchedEffect(activePlaylist?.id) {
-        selectedChip = "ALL"
+        if (selectedChip != "FAVORITES") {
+            selectedChip = "ALL"
+        }
         searchQuery = ""
     }
 
@@ -302,14 +316,10 @@ fun HomeManagerScreen(
         allChannels.map { it.group.ifBlank { "General" } }.distinct().sorted()
     }
 
-    val favoriteCount = remember(allChannels, favoriteUrls) {
-        allChannels.count { favoriteUrls.contains(it.url) }
-    }
-
-    val chipChannels = remember(allChannels, selectedChip, favoriteUrls) {
+    val chipChannels = remember(allChannels, favoriteChannels, selectedChip) {
         when (selectedChip) {
             "ALL" -> allChannels
-            "FAVORITES" -> allChannels.filter { favoriteUrls.contains(it.url) }
+            "FAVORITES" -> favoriteChannels
             else -> allChannels.filter { it.group.ifBlank { "General" } == selectedChip }
         }
     }
@@ -396,7 +406,7 @@ fun HomeManagerScreen(
             }
         }
 
-        // 3. Filter Chips Row: All | Favorites | Categories
+        // 3. Filter Chips Row: All | Favorites (Permanent) | Categories
         LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
@@ -424,7 +434,7 @@ fun HomeManagerScreen(
                             modifier = Modifier.size(14.dp)
                         )
                     },
-                    label = { Text("Favorites ($favoriteCount)", fontSize = 12.sp) }
+                    label = { Text("Favorites (${favoriteChannels.size})", fontSize = 12.sp) }
                 )
             }
             items(categoryNames) { cat ->
@@ -542,7 +552,7 @@ fun HomeManagerScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        IconButton(onClick = { onToggleFavorite(channel.url) }, modifier = Modifier.size(28.dp)) {
+                        IconButton(onClick = { onToggleFavorite(channel) }, modifier = Modifier.size(28.dp)) {
                             Icon(
                                 if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                                 contentDescription = "Fav",
@@ -581,7 +591,7 @@ fun PlayerScreen(
     initialIndex: Int,
     epgMap: Map<String, String>,
     favoriteUrls: Set<String>,
-    onToggleFavorite: (String) -> Unit,
+    onToggleFavorite: (Channel) -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -848,7 +858,6 @@ fun PlayerScreen(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Top Channel + EPG + REC Indicator
             if (showOverlayControls && currentChannel != null) {
                 val epgNow = epgMap[currentChannel.tvgId] ?: epgMap[currentChannel.name]
                 Row(
@@ -881,7 +890,6 @@ fun PlayerScreen(
                 }
             }
 
-            // Gesture HUD
             gestureHudText?.let { hud ->
                 Box(
                     modifier = Modifier
@@ -893,7 +901,6 @@ fun PlayerScreen(
                 }
             }
 
-            // Fullscreen Controls Overlay
             if (isFullscreen && showOverlayControls) {
                 Row(
                     modifier = Modifier
@@ -968,7 +975,7 @@ fun PlayerScreen(
                             Icon(Icons.Default.HighQuality, contentDescription = "Quality", modifier = Modifier.size(20.dp))
                         }
                         IconButton(
-                            onClick = { currentChannel?.url?.let { onToggleFavorite(it) } },
+                            onClick = { currentChannel?.let { onToggleFavorite(it) } },
                             modifier = Modifier.size(32.dp)
                         ) {
                             Icon(
@@ -983,7 +990,6 @@ fun PlayerScreen(
                         }
                     }
 
-                    // Slim Volume 0-200% Bar
                     Row(
                         modifier = Modifier.fillMaxWidth().height(24.dp).padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -1010,7 +1016,6 @@ fun PlayerScreen(
                 }
             }
 
-            // Compact Search Bar
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1043,7 +1048,6 @@ fun PlayerScreen(
                 }
             }
 
-            // Compact Channel List with Logos
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 itemsIndexed(filteredChannels) { _, channel ->
                     val actualIndex = channels.indexOf(channel)
@@ -1076,7 +1080,7 @@ fun PlayerScreen(
                                 Text(epgNow, fontSize = 10.sp, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        IconButton(onClick = { onToggleFavorite(channel.url) }, modifier = Modifier.size(28.dp)) {
+                        IconButton(onClick = { onToggleFavorite(channel) }, modifier = Modifier.size(28.dp)) {
                             Icon(
                                 if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                                 contentDescription = "Fav",
@@ -1091,7 +1095,6 @@ fun PlayerScreen(
         }
     }
 
-    // Audio Dialog
     if (showAudioDialog) {
         val audioTracks = getTrackOptions(exoPlayer.currentTracks, C.TRACK_TYPE_AUDIO)
         AlertDialog(
@@ -1123,7 +1126,6 @@ fun PlayerScreen(
         )
     }
 
-    // Quality Dialog
     if (showQualityDialog) {
         val videoTracks = getTrackOptions(exoPlayer.currentTracks, C.TRACK_TYPE_VIDEO)
         AlertDialog(
@@ -1469,10 +1471,37 @@ fun loadPlaylists(prefs: android.content.SharedPreferences): List<SavedPlaylist>
     return list
 }
 
-fun saveFavorites(prefs: android.content.SharedPreferences, urls: Set<String>) {
-    prefs.edit().putStringSet("fav_urls", urls).apply()
+fun saveFavoriteChannels(prefs: android.content.SharedPreferences, list: List<Channel>) {
+    val arr = JSONArray()
+    list.forEach {
+        val obj = JSONObject()
+        obj.put("name", it.name)
+        obj.put("url", it.url)
+        obj.put("group", it.group)
+        obj.put("tvgId", it.tvgId)
+        obj.put("logoUrl", it.logoUrl)
+        arr.put(obj)
+    }
+    prefs.edit().putString("saved_favorite_channels", arr.toString()).apply()
 }
 
-fun loadFavorites(prefs: android.content.SharedPreferences): Set<String> {
-    return prefs.getStringSet("fav_urls", emptySet())?.toSet() ?: emptySet()
+fun loadFavoriteChannels(prefs: android.content.SharedPreferences): List<Channel> {
+    val raw = prefs.getString("saved_favorite_channels", null) ?: return emptyList()
+    val list = mutableListOf<Channel>()
+    try {
+        val arr = JSONArray(raw)
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            list.add(
+                Channel(
+                    name = o.optString("name"),
+                    url = o.optString("url"),
+                    group = o.optString("group", "General"),
+                    tvgId = o.optString("tvgId"),
+                    logoUrl = o.optString("logoUrl")
+                )
+            )
+        }
+    } catch (_: Exception) {}
+    return list
 }
