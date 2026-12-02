@@ -16,9 +16,20 @@ android {
         versionName = "1.0"
     }
 
+    signingConfigs {
+        create("release") {
+            storeFile = file("release-key.jks")
+            storePassword = System.getenv("KEYSTORE_PASS") ?: "iptv123456"
+            keyAlias = System.getenv("KEY_ALIAS") ?: "iptvkey"
+            keyPassword = System.getenv("KEY_PASS") ?: "iptv123456"
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 
@@ -47,12 +58,11 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    // Media3 ExoPlayer (HLS, Live streams, Audio & Video track control)
+    // Media3 ExoPlayer
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
 
-   // Channel logos load aur cache karne ke liye
+    // Channel logos load aur cache karne ke liye
     implementation("io.coil-kt:coil-compose:2.7.0")
-
 }
