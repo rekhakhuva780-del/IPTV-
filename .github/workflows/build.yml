@@ -1,4 +1,4 @@
-name: Build IPTV APK
+name: Build IPTV Release APK
 
 on:
   push:
@@ -19,16 +19,28 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Generate Release Keystore
+        run: |
+          if [ ! -f app/release-key.jks ]; then
+            keytool -genkeypair -v \
+              -keystore app/release-key.jks \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias iptvkey \
+              -storepass iptv123456 \
+              -keypass iptv123456 \
+              -dname "CN=MyIPTV, OU=App, O=MyIPTV, L=Rajkot, S=Gujarat, C=IN"
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug
+      - name: Build Signed Release APK
+        run: gradle assembleRelease
 
-      - name: Upload APK
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: MyIPTV-Debug-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: MyIPTV-Release-APK
+          path: app/build/outputs/apk/release/app-release.apk
