@@ -866,7 +866,11 @@ fun PlayerScreen(
                     PlayerView(ctx).apply {
                         player = exoPlayer
                         useController = false
+                        keepScreenOn = true
                     }
+                },
+                update = { view ->
+                    view.keepScreenOn = isPlaying
                 },
                 modifier = Modifier.fillMaxSize()
             )
