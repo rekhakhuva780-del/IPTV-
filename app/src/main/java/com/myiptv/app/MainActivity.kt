@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -30,8 +31,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -83,6 +86,7 @@ data class SavedPlaylist(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val url: String = "",
+    val localFilePath: String = "",
     val localContent: String = "",
     val epgUrl: String = ""
 )
@@ -145,7 +149,7 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
     var allChannels by remember { mutableStateOf(emptyList<Channel>()) }
     var epgMap by remember { mutableStateOf(emptyMap<String, String>()) }
 
-    // Home screen state ko yahan save rakha hai taaki player se back aane par refresh/reset na ho
+    // Home screen state preserved across back navigation
     var selectedChip by remember { mutableStateOf("ALL") }
     var homeSearchQuery by remember { mutableStateOf("") }
     val homeListState = rememberLazyListState()
@@ -161,7 +165,7 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
     var playerTitle by remember { mutableStateOf("All Channels") }
     var initialChannelIndex by remember { mutableIntStateOf(0) }
 
-    // Load active playlist & EPG (Sirf jab playlist badle)
+    // Load active playlist & EPG (Only when playlist changes)
     LaunchedEffect(activePlaylist?.id) {
         if (selectedChip != "FAVORITES") {
             selectedChip = "ALL"
@@ -175,16 +179,48 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
             return@LaunchedEffect
         }
         statusMessage = "Loading..."
-        allChannels = withContext(Dispatchers.IO) {
-            val rawM3u = if (pl.localContent.isNotBlank()) pl.localContent else fetchTextFromUrl(pl.url)
-            parseM3u(rawM3u)
+
+        val loadResult = withContext(Dispatchers.IO) {
+            try {
+                when {
+                    pl.localFilePath.isNotBlank() -> {
+                        val file = File(pl.localFilePath)
+                        if (file.exists()) {
+                            Pair(file.readText(Charsets.UTF_8), null)
+                        } else {
+                            Pair("", "Local M3U file nahi mili")
+                        }
+                    }
+                    pl.localContent.isNotBlank() -> {
+                        Pair(pl.localContent, null)
+                    }
+                    pl.url.isNotBlank() -> {
+                        fetchTextWithStatus(pl.url)
+                    }
+                    else -> Pair("", "URL ya file khali hai")
+                }
+            } catch (e: Exception) {
+                Pair("", "Read error: ${e.message}")
+            }
         }
-        statusMessage = if (allChannels.isEmpty()) "0 channels" else "${allChannels.size} channels"
+
+        val rawM3u = loadResult.first
+        val err = loadResult.second
+
+        if (rawM3u.isBlank()) {
+            allChannels = emptyList()
+            statusMessage = err ?: "Playlist load nahi hui"
+            Toast.makeText(context, statusMessage, Toast.LENGTH_LONG).show()
+        } else {
+            val parsed = withContext(Dispatchers.IO) { parseM3u(rawM3u) }
+            allChannels = parsed
+            statusMessage = if (parsed.isEmpty()) "0 channels (M3U format galat hai)" else "${parsed.size} channels"
+        }
 
         if (pl.epgUrl.isNotBlank()) {
             epgMap = withContext(Dispatchers.IO) {
-                val xml = fetchTextFromUrl(pl.epgUrl)
-                parseCurrentEpg(xml)
+                val xmlRes = fetchTextWithStatus(pl.epgUrl)
+                parseCurrentEpg(xmlRes.first)
             }
         } else {
             epgMap = emptyMap()
@@ -235,8 +271,12 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
                 playlists = updated
                 savePlaylists(prefs, updated)
                 activePlaylist = newPl
+                Toast.makeText(context, "${newPl.name} add ho gayi!", Toast.LENGTH_SHORT).show()
             },
             onDeletePlaylist = { pl ->
+                if (pl.localFilePath.isNotBlank()) {
+                    try { File(pl.localFilePath).delete() } catch (_: Exception) {}
+                }
                 val updated = playlists.filterNot { it.id == pl.id }
                 playlists = updated
                 savePlaylists(prefs, updated)
@@ -298,7 +338,7 @@ fun ChannelLogo(logoUrl: String, channelName: String) {
 }
 
 // =========================================================================
-// SCREEN 1: HOME MANAGER (Scroll Position & Chip Preserved on Back)
+// SCREEN 1: HOME MANAGER
 // =========================================================================
 @Composable
 fun HomeManagerScreen(
@@ -371,7 +411,14 @@ fun HomeManagerScreen(
             Spacer(Modifier.width(6.dp))
             Text("My IPTV Pro", fontWeight = FontWeight.Bold, fontSize = 15.sp)
             Spacer(Modifier.width(6.dp))
-            Text("($statusMessage)", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f), maxLines = 1)
+            Text(
+                text = "($statusMessage)",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             IconButton(onClick = { showAddDialog = true }, modifier = Modifier.size(34.dp)) {
                 Icon(Icons.Default.AddCircle, contentDescription = "Add M3U", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
             }
@@ -425,7 +472,7 @@ fun HomeManagerScreen(
             }
         }
 
-        // 3. Filter Chips Row: All | Favorites (Permanent) | Categories
+        // 3. Filter Chips Row: All | Favorites | Categories
         LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
@@ -529,12 +576,12 @@ fun HomeManagerScreen(
 
         HorizontalDivider(thickness = 0.6.dp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f))
 
-        // 5. Open Compact Channel List with Logos (Scroll Position Saved)
+        // 5. Open Compact Channel List with Logos
         if (displayedChannels.isEmpty()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Text(
                     text = if (selectedChip == "FAVORITES") "Abhi koi Favorite channel nahi hai.\nChannel ke aage ❤️ dabakar add karein."
-                    else "Koi channel nahi mila",
+                    else statusMessage,
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                 )
@@ -591,6 +638,7 @@ fun HomeManagerScreen(
 
     if (showAddDialog) {
         AddPlaylistDialog(
+            defaultPlaylistNumber = playlists.size + 1,
             onDismiss = { showAddDialog = false },
             onSave = {
                 onAddPlaylist(it)
@@ -601,7 +649,7 @@ fun HomeManagerScreen(
 }
 
 // =========================================================================
-// SCREEN 2: COMPACT PLAYER (Auto-Scroll to Current Channel + Wake-Lock)
+// SCREEN 2: COMPACT PLAYER (Auto-Scroll + Wake-Lock + Gestures + Recording)
 // =========================================================================
 @OptIn(UnstableApi::class)
 @Composable
@@ -627,10 +675,8 @@ fun PlayerScreen(
     var showOverlayControls by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
 
-    // Player list state: shuru me hi current channel par khulega
     val playerListState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex.coerceAtLeast(0))
 
-    // Volume (0..200%) & Brightness (0.05..1.0)
     var volumePercent by remember { mutableFloatStateOf(100f) }
     var brightnessLevel by remember {
         mutableFloatStateOf(
@@ -640,17 +686,14 @@ fun PlayerScreen(
     var gestureHudText by remember { mutableStateOf<String?>(null) }
     var hudJob by remember { mutableStateOf<Job?>(null) }
 
-    // Recording State
     var isRecording by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
     val recordingFlag = remember { AtomicBoolean(false) }
     var recordingJob by remember { mutableStateOf<Job?>(null) }
 
-    // Dialogs
     var showAudioDialog by remember { mutableStateOf(false) }
     var showQualityDialog by remember { mutableStateOf(false) }
 
-    // ExoPlayer + LoudnessEnhancer
     val exoPlayer = remember { ExoPlayer.Builder(context).build() }
     var loudnessEnhancer by remember { mutableStateOf<LoudnessEnhancer?>(null) }
 
@@ -778,8 +821,6 @@ fun PlayerScreen(
         playAt(initialIndex)
     }
 
-    // Channel change hone par ya fullscreen se bahar aane par list ko current channel par scroll karein
-    // taaki current channel aur uske baad ke saare channels turant dikhein
     LaunchedEffect(currentIndex, isFullscreen, searchQuery) {
         if (!isFullscreen && currentIndex in channels.indices) {
             val targetIdx = if (searchQuery.isBlank()) {
@@ -793,7 +834,6 @@ fun PlayerScreen(
         }
     }
 
-    // Video play hote waqt screen sleep/off hone se rokna
     DisposableEffect(isPlaying) {
         if (isPlaying) {
             activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -871,7 +911,6 @@ fun PlayerScreen(
             }
         }
 
-        // Video Player Box with Swipe Gestures
         Box(
             modifier = if (isFullscreen) {
                 Modifier.fillMaxSize().background(Color.Black)
@@ -1231,25 +1270,55 @@ fun PlayerScreen(
 }
 
 // =========================================================================
-// DIALOGS & HELPER FUNCTIONS
+// FIXED ADD PLAYLIST DIALOG (Internal File Storage + Auto-Name + Clear Errors)
 // =========================================================================
 
 @Composable
-fun AddPlaylistDialog(onDismiss: () -> Unit, onSave: (SavedPlaylist) -> Unit) {
+fun AddPlaylistDialog(
+    defaultPlaylistNumber: Int,
+    onDismiss: () -> Unit,
+    onSave: (SavedPlaylist) -> Unit
+) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val playlistId = remember { UUID.randomUUID().toString() }
+
     var name by remember { mutableStateOf("") }
     var url by remember { mutableStateOf("") }
     var epgUrl by remember { mutableStateOf("") }
-    var localContent by remember { mutableStateOf("") }
-    var pickedFileName by remember { mutableStateOf("") }
+    var savedLocalFilePath by remember { mutableStateOf("") }
+    var pickedFileStatus by remember { mutableStateOf("") }
+    var isReadingFile by remember { mutableStateOf(false) }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        uri?.let {
-            try {
-                localContent = context.contentResolver.openInputStream(it)?.bufferedReader()?.use { r -> r.readText() } ?: ""
-                pickedFileName = "M3U File select ho gayi (${localContent.length} chars)"
-            } catch (_: Exception) {
-                pickedFileName = "File read karne me error aaya"
+        uri?.let { selectedUri ->
+            isReadingFile = true
+            pickedFileStatus = "M3U file read ho rahi hai..."
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val displayName = getFileDisplayName(context, selectedUri)
+                    val outFile = File(context.filesDir, "playlist_$playlistId.m3u")
+                    context.contentResolver.openInputStream(selectedUri)?.use { inp ->
+                        FileOutputStream(outFile).use { out ->
+                            inp.copyTo(out)
+                        }
+                    }
+                    val sizeKb = (outFile.length() / 1024L).coerceAtLeast(1L)
+                    withContext(Dispatchers.Main) {
+                        savedLocalFilePath = outFile.absolutePath
+                        if (name.isBlank() && displayName.isNotBlank()) {
+                            name = displayName.substringBeforeLast(".")
+                        }
+                        pickedFileStatus = "File ready: $displayName ($sizeKb KB)"
+                        isReadingFile = false
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        savedLocalFilePath = ""
+                        pickedFileStatus = "File read error: ${e.message}"
+                        isReadingFile = false
+                    }
+                }
             }
         }
     }
@@ -1258,30 +1327,140 @@ fun AddPlaylistDialog(onDismiss: () -> Unit, onSave: (SavedPlaylist) -> Unit) {
         onDismissRequest = onDismiss,
         title = { Text("Nayi Playlist Add Karein") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Playlist ka Naam") })
-                OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("M3U URL (ya niche file chunein)") })
-                Button(onClick = { filePicker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Playlist ka Naam (Optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("M3U URL (ya niche file chunein)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                    enabled = !isReadingFile,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Icon(Icons.Default.FolderOpen, contentDescription = null)
                     Spacer(Modifier.width(6.dp))
-                    Text("Phone se .M3U File Chunein")
+                    Text(if (isReadingFile) "File Load Ho Rahi Hai..." else "Phone se .M3U File Chunein")
                 }
-                if (pickedFileName.isNotBlank()) {
-                    Text(pickedFileName, fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                if (pickedFileStatus.isNotBlank()) {
+                    Text(pickedFileStatus, fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
                 }
-                OutlinedTextField(value = epgUrl, onValueChange = { epgUrl = it }, label = { Text("EPG XMLTV URL (Optional)") })
+                OutlinedTextField(
+                    value = epgUrl,
+                    onValueChange = { epgUrl = it },
+                    label = { Text("EPG XMLTV URL (Optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
         confirmButton = {
-            Button(onClick = {
-                if (name.isNotBlank() && (url.isNotBlank() || localContent.isNotBlank())) {
-                    onSave(SavedPlaylist(name = name.trim(), url = url.trim(), localContent = localContent, epgUrl = epgUrl.trim()))
+            Button(
+                enabled = !isReadingFile,
+                onClick = {
+                    val cleanUrl = url.trim()
+                    if (cleanUrl.isBlank() && savedLocalFilePath.isBlank()) {
+                        Toast.makeText(context, "Pehle M3U URL daalein ya file select karein", Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    val finalName = name.trim().ifBlank { "Playlist $defaultPlaylistNumber" }
+                    onSave(
+                        SavedPlaylist(
+                            id = playlistId,
+                            name = finalName,
+                            url = if (savedLocalFilePath.isBlank()) cleanUrl else "",
+                            localFilePath = savedLocalFilePath,
+                            epgUrl = epgUrl.trim()
+                        )
+                    )
                 }
-            }) { Text("Save Karein") }
+            ) { Text("Save Karein") }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+        dismissButton = {
+            TextButton(onClick = {
+                if (savedLocalFilePath.isNotBlank()) {
+                    try { File(savedLocalFilePath).delete() } catch (_: Exception) {}
+                }
+                onDismiss()
+            }) { Text("Cancel") }
+        }
     )
 }
+
+fun getFileDisplayName(context: Context, uri: Uri): String {
+    var result = "playlist.m3u"
+    try {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) {
+                result = cursor.getString(idx) ?: result
+            }
+        }
+    } catch (_: Exception) {}
+    return result
+}
+
+// =========================================================================
+// NETWORK, M3U EXPORT, RECORDING & PARSING HELPERS
+// =========================================================================
+
+fun fetchTextWithStatus(urlStr: String): Pair<String, String?> {
+    if (urlStr.isBlank()) return Pair("", "URL khali hai")
+    return try {
+        var currentUrl = urlStr.trim()
+        if (!currentUrl.startsWith("http://", ignoreCase = true) && !currentUrl.startsWith("https://", ignoreCase = true)) {
+            currentUrl = "http://$currentUrl"
+        }
+
+        var redirects = 0
+        while (redirects < 5) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 25000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36")
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Encoding", "identity")
+            }
+
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) return Pair("", "Redirect error ($code)")
+                currentUrl = URI(currentUrl).resolve(loc).toString()
+                redirects++
+                continue
+            }
+
+            if (code !in 200..299) {
+                conn.disconnect()
+                return Pair("", "Server error: HTTP $code")
+            }
+
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            conn.disconnect()
+            return Pair(text, null)
+        }
+        Pair("", "Too many redirects")
+    } catch (e: Exception) {
+        Pair("", "Link error: ${e.localizedMessage ?: "Network failed"}")
+    }
+}
+
+fun fetchTextFromUrl(urlStr: String): String = fetchTextWithStatus(urlStr).first
 
 fun exportM3uToDownloads(context: Context, baseName: String, channels: List<Channel>): String {
     if (channels.isEmpty()) return "Export karne ke liye koi channel nahi hai"
@@ -1411,44 +1590,33 @@ fun getTrackOptions(tracks: Tracks, trackType: Int): List<TrackOption> {
     return options
 }
 
-fun fetchTextFromUrl(urlStr: String): String {
-    if (urlStr.isBlank()) return ""
-    return try {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
-        conn.connectTimeout = 10000
-        conn.readTimeout = 15000
-        conn.inputStream.bufferedReader().use { it.readText() }
-    } catch (_: Exception) {
-        ""
-    }
-}
-
 fun parseM3u(content: String): List<Channel> {
     val list = mutableListOf<Channel>()
-    val lines = content.lines()
-    var currentName = "Unknown Channel"
+    val lines = content.removePrefix("\uFEFF").lines()
+    var currentName = ""
     var currentGroup = "General"
     var currentTvgId = ""
     var currentLogo = ""
 
     for (rawLine in lines) {
         val line = rawLine.trim()
-        if (line.startsWith("#EXTINF")) {
+        if (line.startsWith("#EXTINF", ignoreCase = true)) {
             currentTvgId = Regex("""tvg-id="([^"]*)"""").find(line)?.groupValues?.get(1) ?: ""
             currentLogo = Regex("""tvg-logo="([^"]*)"""").find(line)?.groupValues?.get(1) ?: ""
             currentGroup = Regex("""group-title="([^"]*)"""").find(line)?.groupValues?.get(1) ?: "General"
-            currentName = line.substringAfterLast(",", "Unknown Channel").trim()
+            currentName = line.substringAfterLast(",", "").trim()
         } else if (line.isNotEmpty() && !line.startsWith("#")) {
+            val finalName = currentName.ifBlank { "Channel ${list.size + 1}" }
             list.add(
                 Channel(
-                    name = currentName,
+                    name = finalName,
                     url = line,
-                    group = currentGroup,
+                    group = currentGroup.ifBlank { "General" },
                     tvgId = currentTvgId,
                     logoUrl = currentLogo
                 )
             )
-            currentName = "Unknown Channel"
+            currentName = ""
             currentGroup = "General"
             currentTvgId = ""
             currentLogo = ""
@@ -1502,7 +1670,7 @@ fun savePlaylists(prefs: android.content.SharedPreferences, list: List<SavedPlay
         obj.put("id", it.id)
         obj.put("name", it.name)
         obj.put("url", it.url)
-        obj.put("localContent", it.localContent)
+        obj.put("localFilePath", it.localFilePath)
         obj.put("epgUrl", it.epgUrl)
         arr.put(obj)
     }
@@ -1521,6 +1689,7 @@ fun loadPlaylists(prefs: android.content.SharedPreferences): List<SavedPlaylist>
                     id = o.optString("id"),
                     name = o.optString("name"),
                     url = o.optString("url"),
+                    localFilePath = o.optString("localFilePath"),
                     localContent = o.optString("localContent"),
                     epgUrl = o.optString("epgUrl")
                 )
