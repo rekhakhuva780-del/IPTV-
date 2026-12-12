@@ -11,8 +11,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
-import android.widget.Toast
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -25,9 +25,11 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
@@ -143,7 +145,12 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
     var allChannels by remember { mutableStateOf(emptyList<Channel>()) }
     var epgMap by remember { mutableStateOf(emptyMap<String, String>()) }
 
-    // Permanent Global Favorites (Playlist change hone par bhi nahi hatenge)
+    // Home screen state ko yahan save rakha hai taaki player se back aane par refresh/reset na ho
+    var selectedChip by remember { mutableStateOf("ALL") }
+    var homeSearchQuery by remember { mutableStateOf("") }
+    val homeListState = rememberLazyListState()
+
+    // Permanent Global Favorites
     var favoriteChannels by remember { mutableStateOf(loadFavoriteChannels(prefs)) }
     val favoriteUrls = remember(favoriteChannels) { favoriteChannels.map { it.url }.toSet() }
 
@@ -154,8 +161,14 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
     var playerTitle by remember { mutableStateOf("All Channels") }
     var initialChannelIndex by remember { mutableIntStateOf(0) }
 
-    // Load active playlist & EPG
-    LaunchedEffect(activePlaylist) {
+    // Load active playlist & EPG (Sirf jab playlist badle)
+    LaunchedEffect(activePlaylist?.id) {
+        if (selectedChip != "FAVORITES") {
+            selectedChip = "ALL"
+        }
+        homeSearchQuery = ""
+        homeListState.scrollToItem(0)
+
         val pl = activePlaylist ?: run {
             allChannels = emptyList()
             statusMessage = "Koi playlist select nahi hai"
@@ -211,6 +224,11 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
             favoriteUrls = favoriteUrls,
             epgMap = epgMap,
             statusMessage = statusMessage,
+            selectedChip = selectedChip,
+            onSelectChip = { selectedChip = it },
+            searchQuery = homeSearchQuery,
+            onSearchQueryChange = { homeSearchQuery = it },
+            listState = homeListState,
             onSelectPlaylist = { activePlaylist = it },
             onAddPlaylist = { newPl ->
                 val updated = playlists + newPl
@@ -280,7 +298,7 @@ fun ChannelLogo(logoUrl: String, channelName: String) {
 }
 
 // =========================================================================
-// SCREEN 1: HOME MANAGER (Permanent Favorites + Filter Chips + Logos)
+// SCREEN 1: HOME MANAGER (Scroll Position & Chip Preserved on Back)
 // =========================================================================
 @Composable
 fun HomeManagerScreen(
@@ -293,6 +311,11 @@ fun HomeManagerScreen(
     favoriteUrls: Set<String>,
     epgMap: Map<String, String>,
     statusMessage: String,
+    selectedChip: String,
+    onSelectChip: (String) -> Unit,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    listState: LazyListState,
     onSelectPlaylist: (SavedPlaylist) -> Unit,
     onAddPlaylist: (SavedPlaylist) -> Unit,
     onDeletePlaylist: (SavedPlaylist) -> Unit,
@@ -300,18 +323,8 @@ fun HomeManagerScreen(
     onOpenPlayer: (List<Channel>, String, Int) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showAddDialog by remember { mutableStateOf(false) }
-    var selectedChip by remember { mutableStateOf("ALL") }
-    var searchQuery by remember { mutableStateOf("") }
-
-    // Playlist badalne par agar koi category select thi to ALL par reset karein,
-    // lekin agar FAVORITES khula hai to wahi rehne dein
-    LaunchedEffect(activePlaylist?.id) {
-        if (selectedChip != "FAVORITES") {
-            selectedChip = "ALL"
-        }
-        searchQuery = ""
-    }
 
     val categoryNames = remember(allChannels) {
         allChannels.map { it.group.ifBlank { "General" } }.distinct().sorted()
@@ -337,6 +350,11 @@ fun HomeManagerScreen(
         "ALL" -> activePlaylist?.name ?: "All Channels"
         "FAVORITES" -> "Favorites"
         else -> selectedChip
+    }
+
+    fun changeChip(newChip: String) {
+        onSelectChip(newChip)
+        scope.launch { listState.scrollToItem(0) }
     }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -417,7 +435,7 @@ fun HomeManagerScreen(
             item {
                 FilterChip(
                     selected = selectedChip == "ALL",
-                    onClick = { selectedChip = "ALL" },
+                    onClick = { changeChip("ALL") },
                     modifier = Modifier.height(30.dp),
                     label = { Text("All (${allChannels.size})", fontSize = 12.sp) }
                 )
@@ -425,7 +443,7 @@ fun HomeManagerScreen(
             item {
                 FilterChip(
                     selected = selectedChip == "FAVORITES",
-                    onClick = { selectedChip = "FAVORITES" },
+                    onClick = { changeChip("FAVORITES") },
                     modifier = Modifier.height(30.dp),
                     leadingIcon = {
                         Icon(
@@ -441,7 +459,7 @@ fun HomeManagerScreen(
             items(categoryNames) { cat ->
                 FilterChip(
                     selected = selectedChip == cat,
-                    onClick = { selectedChip = cat },
+                    onClick = { changeChip(cat) },
                     modifier = Modifier.height(30.dp),
                     label = { Text(cat, fontSize = 12.sp, maxLines = 1) }
                 )
@@ -468,7 +486,7 @@ fun HomeManagerScreen(
                 Spacer(Modifier.width(6.dp))
                 BasicTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it },
+                    onValueChange = { onSearchQueryChange(it) },
                     singleLine = true,
                     textStyle = LocalTextStyle.current.copy(color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp),
                     modifier = Modifier.weight(1f),
@@ -489,7 +507,7 @@ fun HomeManagerScreen(
                     Icon(
                         Icons.Default.Close,
                         contentDescription = "Clear",
-                        modifier = Modifier.size(16.dp).clickable { searchQuery = "" }
+                        modifier = Modifier.size(16.dp).clickable { onSearchQueryChange("") }
                     )
                 }
             }
@@ -511,7 +529,7 @@ fun HomeManagerScreen(
 
         HorizontalDivider(thickness = 0.6.dp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f))
 
-        // 5. Open Compact Channel List with Logos
+        // 5. Open Compact Channel List with Logos (Scroll Position Saved)
         if (displayedChannels.isEmpty()) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Text(
@@ -522,7 +540,10 @@ fun HomeManagerScreen(
                 )
             }
         } else {
-            LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth()
+            ) {
                 itemsIndexed(displayedChannels) { idx, channel ->
                     val isFav = favoriteUrls.contains(channel.url)
                     val epgNow = epgMap[channel.tvgId] ?: epgMap[channel.name]
@@ -580,7 +601,7 @@ fun HomeManagerScreen(
 }
 
 // =========================================================================
-// SCREEN 2: COMPACT PLAYER (Fullscreen + Swipe Gestures + Recording + Logos)
+// SCREEN 2: COMPACT PLAYER (Auto-Scroll to Current Channel + Wake-Lock)
 // =========================================================================
 @OptIn(UnstableApi::class)
 @Composable
@@ -605,6 +626,9 @@ fun PlayerScreen(
     var isFullscreen by remember { mutableStateOf(false) }
     var showOverlayControls by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
+
+    // Player list state: shuru me hi current channel par khulega
+    val playerListState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex.coerceAtLeast(0))
 
     // Volume (0..200%) & Brightness (0.05..1.0)
     var volumePercent by remember { mutableFloatStateOf(100f) }
@@ -743,16 +767,29 @@ fun PlayerScreen(
         }
     }
 
+    val currentChannel = channels.getOrNull(currentIndex)
+    val isCurrentFav = currentChannel?.url?.let { favoriteUrls.contains(it) } == true
+    val filteredChannels = remember(channels, searchQuery) {
+        if (searchQuery.isBlank()) channels
+        else channels.filter { it.name.contains(searchQuery, ignoreCase = true) || it.group.contains(searchQuery, ignoreCase = true) }
+    }
+
     LaunchedEffect(Unit) {
         playAt(initialIndex)
     }
 
-    BackHandler {
-        if (isFullscreen) {
-            setFullscreen(false)
-        } else {
-            stopRecording()
-            onBack()
+    // Channel change hone par ya fullscreen se bahar aane par list ko current channel par scroll karein
+    // taaki current channel aur uske baad ke saare channels turant dikhein
+    LaunchedEffect(currentIndex, isFullscreen, searchQuery) {
+        if (!isFullscreen && currentIndex in channels.indices) {
+            val targetIdx = if (searchQuery.isBlank()) {
+                currentIndex
+            } else {
+                filteredChannels.indexOf(channels[currentIndex])
+            }
+            if (targetIdx >= 0) {
+                playerListState.scrollToItem(targetIdx)
+            }
         }
     }
 
@@ -765,6 +802,15 @@ fun PlayerScreen(
         }
         onDispose {
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    BackHandler {
+        if (isFullscreen) {
+            setFullscreen(false)
+        } else {
+            stopRecording()
+            onBack()
         }
     }
 
@@ -792,13 +838,6 @@ fun PlayerScreen(
             try { loudnessEnhancer?.release() } catch (_: Exception) {}
             exoPlayer.release()
         }
-    }
-
-    val currentChannel = channels.getOrNull(currentIndex)
-    val isCurrentFav = currentChannel?.url?.let { favoriteUrls.contains(it) } == true
-    val filteredChannels = remember(channels, searchQuery) {
-        if (searchQuery.isBlank()) channels
-        else channels.filter { it.name.contains(searchQuery, ignoreCase = true) || it.group.contains(searchQuery, ignoreCase = true) }
     }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -1065,7 +1104,10 @@ fun PlayerScreen(
                 }
             }
 
-            LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                state = playerListState,
+                modifier = Modifier.weight(1f).fillMaxWidth()
+            ) {
                 itemsIndexed(filteredChannels) { _, channel ->
                     val actualIndex = channels.indexOf(channel)
                     val isSelected = actualIndex == currentIndex
