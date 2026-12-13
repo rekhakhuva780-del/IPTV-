@@ -165,13 +165,16 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
     var playerTitle by remember { mutableStateOf("All Channels") }
     var initialChannelIndex by remember { mutableIntStateOf(0) }
 
-    // Load active playlist & EPG (Only when playlist changes)
+        // Load active playlist & EPG (Only when playlist changes)
     LaunchedEffect(activePlaylist?.id) {
         if (selectedChip != "FAVORITES") {
             selectedChip = "ALL"
         }
         homeSearchQuery = ""
-        homeListState.scrollToItem(0)
+        if (homeListState.layoutInfo.totalItemsCount > 0) {
+            homeListState.scrollToItem(0)
+        }
+        
 
         val pl = activePlaylist ?: run {
             allChannels = emptyList()
