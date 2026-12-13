@@ -47,6 +47,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -56,11 +57,16 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -75,9 +81,13 @@ import java.io.StringReader
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
+
+private const val DEFAULT_BROWSER_UA =
+    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
 // --- Data Models ---
 enum class AppScreen { HOME, PLAYER }
@@ -96,7 +106,9 @@ data class Channel(
     val url: String,
     val group: String = "General",
     val tvgId: String = "",
-    val logoUrl: String = ""
+    val logoUrl: String = "",
+    val userAgent: String = "",
+    val referer: String = ""
 )
 
 data class TrackOption(
@@ -165,7 +177,7 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
     var playerTitle by remember { mutableStateOf("All Channels") }
     var initialChannelIndex by remember { mutableIntStateOf(0) }
 
-        // Load active playlist & EPG (Only when playlist changes)
+    // Load active playlist & EPG (Only when playlist changes)
     LaunchedEffect(activePlaylist?.id) {
         if (selectedChip != "FAVORITES") {
             selectedChip = "ALL"
@@ -174,7 +186,6 @@ fun IptvRootApp(isDarkMode: Boolean, onToggleTheme: () -> Unit) {
         if (homeListState.layoutInfo.totalItemsCount > 0) {
             homeListState.scrollToItem(0)
         }
-        
 
         val pl = activePlaylist ?: run {
             allChannels = emptyList()
@@ -397,7 +408,9 @@ fun HomeManagerScreen(
 
     fun changeChip(newChip: String) {
         onSelectChip(newChip)
-        scope.launch { listState.scrollToItem(0) }
+        if (listState.layoutInfo.totalItemsCount > 0) {
+            scope.launch { listState.scrollToItem(0) }
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -586,7 +599,8 @@ fun HomeManagerScreen(
                     text = if (selectedChip == "FAVORITES") "Abhi koi Favorite channel nahi hai.\nChannel ke aage ❤️ dabakar add karein."
                     else statusMessage,
                     fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                    textAlign = TextAlign.Center
                 )
             }
         } else {
@@ -652,7 +666,7 @@ fun HomeManagerScreen(
 }
 
 // =========================================================================
-// SCREEN 2: COMPACT PLAYER (Auto-Scroll + Wake-Lock + Gestures + Recording)
+// SCREEN 2: COMPACT PLAYER (Custom Headers + Error Overlay + Auto-Scroll + Wake-Lock)
 // =========================================================================
 @OptIn(UnstableApi::class)
 @Composable
@@ -674,6 +688,8 @@ fun PlayerScreen(
 
     var currentIndex by remember { mutableIntStateOf(initialIndex) }
     var isPlaying by remember { mutableStateOf(false) }
+    var isBuffering by remember { mutableStateOf(false) }
+    var playerError by remember { mutableStateOf<String?>(null) }
     var isFullscreen by remember { mutableStateOf(false) }
     var showOverlayControls by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
@@ -697,7 +713,21 @@ fun PlayerScreen(
     var showAudioDialog by remember { mutableStateOf(false) }
     var showQualityDialog by remember { mutableStateOf(false) }
 
-    val exoPlayer = remember { ExoPlayer.Builder(context).build() }
+    // Custom HTTP DataSource Factory for User-Agent & Referer support
+    val httpDataSourceFactory = remember {
+        DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(20000)
+            .setUserAgent(DEFAULT_BROWSER_UA)
+    }
+
+    val exoPlayer = remember {
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .build()
+    }
     var loudnessEnhancer by remember { mutableStateOf<LoudnessEnhancer?>(null) }
 
     fun showHud(msg: String) {
@@ -790,7 +820,7 @@ fun PlayerScreen(
         }
 
         recordingJob = scope.launch(Dispatchers.IO) {
-            val savedFile = recordLiveStream(context, ch.name, ch.url, recordingFlag)
+            val savedFile = recordLiveStream(context, ch, recordingFlag)
             withContext(Dispatchers.Main) {
                 isRecording = false
                 if (savedFile != null && savedFile.length() > 0) {
@@ -806,8 +836,27 @@ fun PlayerScreen(
     fun playAt(index: Int) {
         if (index in channels.indices) {
             stopRecording()
+            playerError = null
+            isBuffering = true
             currentIndex = index
-            exoPlayer.setMediaItem(MediaItem.fromUri(channels[index].url))
+
+            val ch = channels[index]
+            val ua = ch.userAgent.ifBlank { DEFAULT_BROWSER_UA }
+            httpDataSourceFactory.setUserAgent(ua)
+
+            val headers = mutableMapOf<String, String>()
+            if (ch.referer.isNotBlank()) {
+                headers["Referer"] = ch.referer
+                try {
+                    val uri = URI(ch.referer)
+                    if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank()) {
+                        headers["Origin"] = "${uri.scheme}://${uri.host}"
+                    }
+                } catch (_: Exception) {}
+            }
+            httpDataSourceFactory.setDefaultRequestProperties(headers)
+
+            exoPlayer.setMediaItem(MediaItem.fromUri(ch.url))
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
         }
@@ -861,6 +910,16 @@ fun PlayerScreen(
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+            }
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = (playbackState == Player.STATE_BUFFERING)
+                if (playbackState == Player.STATE_READY) {
+                    playerError = null
+                }
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                isBuffering = false
+                playerError = getFriendlyPlayerError(error)
             }
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
                 if (audioSessionId != C.AUDIO_SESSION_ID_UNSET) {
@@ -988,6 +1047,7 @@ fun PlayerScreen(
                 }
             }
 
+            // Gesture HUD
             gestureHudText?.let { hud ->
                 Box(
                     modifier = Modifier
@@ -996,6 +1056,63 @@ fun PlayerScreen(
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Text(hud, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+            }
+
+            // Loading Spinner
+            if (isBuffering && playerError == null && gestureHudText == null) {
+                CircularProgressIndicator(
+                    color = Color(0xFF38BDF8),
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.align(Alignment.Center).size(36.dp)
+                )
+            }
+
+            // Channel Error Overlay (Karan + Retry / Next Button)
+            playerError?.let { errMsg ->
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 16.dp)
+                        .background(Color.Black.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        Icons.Default.ErrorOutline,
+                        contentDescription = "Error",
+                        tint = Color(0xFFEF4444),
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = errMsg,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { playAt(currentIndex) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Retry", fontSize = 11.sp)
+                        }
+                        if (currentIndex < channels.lastIndex) {
+                            OutlinedButton(
+                                onClick = { playAt(currentIndex + 1) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text("Next", fontSize = 11.sp, color = Color.White)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1273,7 +1390,7 @@ fun PlayerScreen(
 }
 
 // =========================================================================
-// FIXED ADD PLAYLIST DIALOG (Internal File Storage + Auto-Name + Clear Errors)
+// ADD PLAYLIST DIALOG
 // =========================================================================
 
 @Composable
@@ -1416,10 +1533,56 @@ fun getFileDisplayName(context: Context, uri: Uri): String {
 }
 
 // =========================================================================
-// NETWORK, M3U EXPORT, RECORDING & PARSING HELPERS
+// ERROR REASON HELPER, NETWORK, M3U EXPORT, RECORDING & PARSING
 // =========================================================================
 
-fun fetchTextWithStatus(urlStr: String): Pair<String, String?> {
+@OptIn(UnstableApi::class)
+fun getFriendlyPlayerError(error: PlaybackException): String {
+    val cause = error.cause
+    if (cause is HttpDataSource.InvalidResponseCodeException) {
+        return when (cause.responseCode) {
+            401 -> "Channel ke liye Login/Token zaroori hai (HTTP 401)"
+            403 -> "Channel blocked ya Geo-restricted hai (HTTP 403)"
+            404 -> "Channel offline hai ya link nahi mila (HTTP 404)"
+            410 -> "Channel ka link expire ho gaya hai (HTTP 410)"
+            429 -> "Server par zyada load/limit hai (HTTP 429)"
+            in 500..599 -> "IPTV server down hai (HTTP ${cause.responseCode})"
+            else -> "Server error (HTTP ${cause.responseCode})"
+        }
+    }
+
+    return when (error.errorCode) {
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ->
+            "Internet ya server se connection nahi bana"
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
+            "Server response timeout ho gaya (Slow network)"
+        PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED ->
+            "HTTP stream blocked hai (Cleartext error)"
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ->
+            "Stream ka link ya video file kharab hai"
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ->
+            "Ye stream format player me supported nahi hai"
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FAILED ->
+            "Video/Audio codec phone par support nahi kar raha"
+        PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED,
+        PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED,
+        PlaybackException.ERROR_CODE_DRM_SCHEME_UNSUPPORTED ->
+            "Ye channel DRM encrypted/protected hai"
+        PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ->
+            "Live stream ruk gayi, Retry dabayein"
+        else ->
+            "Channel play nahi hua (${error.errorCodeName})"
+    }
+}
+
+fun fetchTextWithStatus(
+    urlStr: String,
+    userAgent: String = DEFAULT_BROWSER_UA,
+    referer: String = ""
+): Pair<String, String?> {
     if (urlStr.isBlank()) return Pair("", "URL khali hai")
     return try {
         var currentUrl = urlStr.trim()
@@ -1433,7 +1596,10 @@ fun fetchTextWithStatus(urlStr: String): Pair<String, String?> {
                 connectTimeout = 15000
                 readTimeout = 25000
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36")
+                setRequestProperty("User-Agent", userAgent.ifBlank { DEFAULT_BROWSER_UA })
+                if (referer.isNotBlank()) {
+                    setRequestProperty("Referer", referer)
+                }
                 setRequestProperty("Accept", "*/*")
                 setRequestProperty("Accept-Encoding", "identity")
             }
@@ -1463,8 +1629,6 @@ fun fetchTextWithStatus(urlStr: String): Pair<String, String?> {
     }
 }
 
-fun fetchTextFromUrl(urlStr: String): String = fetchTextWithStatus(urlStr).first
-
 fun exportM3uToDownloads(context: Context, baseName: String, channels: List<Channel>): String {
     if (channels.isEmpty()) return "Export karne ke liye koi channel nahi hai"
     val safeName = baseName.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(40).ifBlank { "playlist" }
@@ -1473,6 +1637,12 @@ fun exportM3uToDownloads(context: Context, baseName: String, channels: List<Chan
     val sb = StringBuilder("#EXTM3U\n")
     channels.forEach { ch ->
         sb.append("#EXTINF:-1 tvg-id=\"${ch.tvgId}\" tvg-logo=\"${ch.logoUrl}\" group-title=\"${ch.group}\",${ch.name}\n")
+        if (ch.userAgent.isNotBlank()) {
+            sb.append("#EXTVLCOPT:http-user-agent=${ch.userAgent}\n")
+        }
+        if (ch.referer.isNotBlank()) {
+            sb.append("#EXTVLCOPT:http-referrer=${ch.referer}\n")
+        }
         sb.append("${ch.url}\n")
     }
     val contentBytes = sb.toString().toByteArray(Charsets.UTF_8)
@@ -1517,16 +1687,19 @@ fun copyRecordingToDownloads(context: Context, sourceFile: File) {
     } catch (_: Exception) {}
 }
 
-fun recordLiveStream(context: Context, channelName: String, streamUrl: String, isRecording: AtomicBoolean): File? {
+fun recordLiveStream(context: Context, channel: Channel, isRecording: AtomicBoolean): File? {
     val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
-    val safeName = channelName.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(25).ifBlank { "REC" }
+    val safeName = channel.name.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(25).ifBlank { "REC" }
     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
     val outFile = File(dir, "${safeName}_$stamp.ts")
+    val streamUrl = channel.url
+    val ua = channel.userAgent.ifBlank { DEFAULT_BROWSER_UA }
+    val ref = channel.referer
 
     return try {
         if (streamUrl.contains(".m3u8", ignoreCase = true)) {
             var mediaPlaylistUrl = streamUrl
-            val firstText = fetchTextFromUrl(streamUrl)
+            val firstText = fetchTextWithStatus(streamUrl, ua, ref).first
             if (firstText.contains("#EXT-X-STREAM-INF")) {
                 val variantLine = firstText.lines().firstOrNull { it.isNotBlank() && !it.startsWith("#") }
                 if (!variantLine.isNullOrBlank()) {
@@ -1536,16 +1709,19 @@ fun recordLiveStream(context: Context, channelName: String, streamUrl: String, i
             val downloadedSegments = LinkedHashSet<String>()
             FileOutputStream(outFile).use { fos ->
                 while (isRecording.get()) {
-                    val playlistText = fetchTextFromUrl(mediaPlaylistUrl)
+                    val playlistText = fetchTextWithStatus(mediaPlaylistUrl, ua, ref).first
                     val segLines = playlistText.lines().filter { it.isNotBlank() && !it.startsWith("#") }
                     for (seg in segLines) {
                         if (!isRecording.get()) break
                         val segUrl = try { URI(mediaPlaylistUrl).resolve(seg.trim()).toString() } catch (_: Exception) { seg.trim() }
                         if (downloadedSegments.add(segUrl)) {
                             try {
-                                val conn = URL(segUrl).openConnection() as HttpURLConnection
-                                conn.connectTimeout = 8000
-                                conn.readTimeout = 10000
+                                val conn = (URL(segUrl).openConnection() as HttpURLConnection).apply {
+                                    connectTimeout = 8000
+                                    readTimeout = 10000
+                                    setRequestProperty("User-Agent", ua)
+                                    if (ref.isNotBlank()) setRequestProperty("Referer", ref)
+                                }
                                 conn.inputStream.use { inp -> inp.copyTo(fos) }
                             } catch (_: Exception) {}
                         }
@@ -1554,9 +1730,12 @@ fun recordLiveStream(context: Context, channelName: String, streamUrl: String, i
                 }
             }
         } else {
-            val conn = URL(streamUrl).openConnection() as HttpURLConnection
-            conn.connectTimeout = 10000
-            conn.readTimeout = 15000
+            val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10000
+                readTimeout = 15000
+                setRequestProperty("User-Agent", ua)
+                if (ref.isNotBlank()) setRequestProperty("Referer", ref)
+            }
             FileOutputStream(outFile).use { fos ->
                 conn.inputStream.use { inp ->
                     val buffer = ByteArray(8192)
@@ -1600,6 +1779,8 @@ fun parseM3u(content: String): List<Channel> {
     var currentGroup = "General"
     var currentTvgId = ""
     var currentLogo = ""
+    var currentUserAgent = ""
+    var currentReferer = ""
 
     for (rawLine in lines) {
         val line = rawLine.trim()
@@ -1607,22 +1788,60 @@ fun parseM3u(content: String): List<Channel> {
             currentTvgId = Regex("""tvg-id="([^"]*)"""").find(line)?.groupValues?.get(1) ?: ""
             currentLogo = Regex("""tvg-logo="([^"]*)"""").find(line)?.groupValues?.get(1) ?: ""
             currentGroup = Regex("""group-title="([^"]*)"""").find(line)?.groupValues?.get(1) ?: "General"
+            val inlineUa = Regex("""http-user-agent="([^"]*)"""").find(line)?.groupValues?.get(1) ?: ""
+            val inlineRef = Regex("""http-referr?er="([^"]*)"""").find(line)?.groupValues?.get(1) ?: ""
+            if (inlineUa.isNotBlank()) currentUserAgent = inlineUa
+            if (inlineRef.isNotBlank()) currentReferer = inlineRef
             currentName = line.substringAfterLast(",", "").trim()
+        } else if (line.startsWith("#EXTVLCOPT:", ignoreCase = true)) {
+            val opt = line.substringAfter(":").trim()
+            when {
+                opt.startsWith("http-user-agent=", ignoreCase = true) -> {
+                    currentUserAgent = opt.substringAfter("=").trim()
+                }
+                opt.startsWith("http-referrer=", ignoreCase = true) ||
+                    opt.startsWith("http-referer=", ignoreCase = true) -> {
+                    currentReferer = opt.substringAfter("=").trim()
+                }
+            }
         } else if (line.isNotEmpty() && !line.startsWith("#")) {
+            var cleanUrl = line
+            var ua = currentUserAgent
+            var ref = currentReferer
+
+            // Support pipe syntax: https://stream.m3u8|User-Agent=...&Referer=...
+            if (line.contains("|")) {
+                cleanUrl = line.substringBefore("|").trim()
+                val paramsPart = line.substringAfter("|")
+                paramsPart.split("&").forEach { pair ->
+                    val key = pair.substringBefore("=").trim().lowercase(Locale.US)
+                    val rawVal = pair.substringAfter("=", "").trim()
+                    val decodedVal = try { URLDecoder.decode(rawVal, "UTF-8") } catch (_: Exception) { rawVal }
+                    when (key) {
+                        "user-agent" -> if (decodedVal.isNotBlank()) ua = decodedVal
+                        "referer", "referrer" -> if (decodedVal.isNotBlank()) ref = decodedVal
+                    }
+                }
+            }
+
             val finalName = currentName.ifBlank { "Channel ${list.size + 1}" }
             list.add(
                 Channel(
                     name = finalName,
-                    url = line,
+                    url = cleanUrl,
                     group = currentGroup.ifBlank { "General" },
                     tvgId = currentTvgId,
-                    logoUrl = currentLogo
+                    logoUrl = currentLogo,
+                    userAgent = ua,
+                    referer = ref
                 )
             )
             currentName = ""
             currentGroup = "General"
             currentTvgId = ""
             currentLogo = ""
+            currentUserAgent = ""
+            currentReferer = ""
         }
     }
     return list
@@ -1711,6 +1930,8 @@ fun saveFavoriteChannels(prefs: android.content.SharedPreferences, list: List<Ch
         obj.put("group", it.group)
         obj.put("tvgId", it.tvgId)
         obj.put("logoUrl", it.logoUrl)
+        obj.put("userAgent", it.userAgent)
+        obj.put("referer", it.referer)
         arr.put(obj)
     }
     prefs.edit().putString("saved_favorite_channels", arr.toString()).apply()
@@ -1729,7 +1950,9 @@ fun loadFavoriteChannels(prefs: android.content.SharedPreferences): List<Channel
                     url = o.optString("url"),
                     group = o.optString("group", "General"),
                     tvgId = o.optString("tvgId"),
-                    logoUrl = o.optString("logoUrl")
+                    logoUrl = o.optString("logoUrl"),
+                    userAgent = o.optString("userAgent"),
+                    referer = o.optString("referer")
                 )
             )
         }
