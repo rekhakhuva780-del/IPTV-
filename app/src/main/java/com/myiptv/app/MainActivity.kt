@@ -352,7 +352,7 @@ fun ChannelLogo(logoUrl: String, channelName: String) {
 }
 
 // =========================================================================
-// SCREEN 1: HOME MANAGER
+// SCREEN 1: HOME MANAGER (All + Categories Popup Button | Favorites)
 // =========================================================================
 @Composable
 fun HomeManagerScreen(
@@ -379,9 +379,12 @@ fun HomeManagerScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showAddDialog by remember { mutableStateOf(false) }
+    var showCategoryDialog by remember { mutableStateOf(false) }
 
-    val categoryNames = remember(allChannels) {
-        allChannels.map { it.group.ifBlank { "General" } }.distinct().sorted()
+    val categoryCounts = remember(allChannels) {
+        allChannels.groupBy { it.group.ifBlank { "General" } }
+            .map { (name, list) -> name to list.size }
+            .sortedBy { it.first }
     }
 
     val chipChannels = remember(allChannels, favoriteChannels, selectedChip) {
@@ -488,45 +491,61 @@ fun HomeManagerScreen(
             }
         }
 
-        // 3. Filter Chips Row: All | Favorites | Categories
-        LazyRow(
+        // 3. Fixed Row: All (+ Categories Popup Button) | Favorites
+        val isCategoryActive = selectedChip != "ALL" && selectedChip != "FAVORITES"
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 2.dp),
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            item {
-                FilterChip(
-                    selected = selectedChip == "ALL",
-                    onClick = { changeChip("ALL") },
-                    modifier = Modifier.height(30.dp),
-                    label = { Text("All (${allChannels.size})", fontSize = 12.sp) }
-                )
+            FilterChip(
+                selected = selectedChip != "FAVORITES",
+                onClick = {
+                    if (selectedChip == "ALL") {
+                        showCategoryDialog = true
+                    } else {
+                        changeChip("ALL")
+                    }
+                },
+                modifier = Modifier.weight(1f).height(34.dp),
+                label = {
+                    Text(
+                        text = if (isCategoryActive) "$selectedChip (${chipChannels.size})"
+                        else "All (${allChannels.size})",
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            )
+
+            FilledTonalButton(
+                onClick = { showCategoryDialog = true },
+                modifier = Modifier.height(34.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Icon(Icons.Default.Category, contentDescription = "Categories", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(2.dp))
+                Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(18.dp))
             }
-            item {
-                FilterChip(
-                    selected = selectedChip == "FAVORITES",
-                    onClick = { changeChip("FAVORITES") },
-                    modifier = Modifier.height(30.dp),
-                    leadingIcon = {
-                        Icon(
-                            Icons.Default.Favorite,
-                            contentDescription = null,
-                            tint = if (selectedChip == "FAVORITES") Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                            modifier = Modifier.size(14.dp)
-                        )
-                    },
-                    label = { Text("Favorites (${favoriteChannels.size})", fontSize = 12.sp) }
-                )
-            }
-            items(categoryNames) { cat ->
-                FilterChip(
-                    selected = selectedChip == cat,
-                    onClick = { changeChip(cat) },
-                    modifier = Modifier.height(30.dp),
-                    label = { Text(cat, fontSize = 12.sp, maxLines = 1) }
-                )
-            }
+
+            FilterChip(
+                selected = selectedChip == "FAVORITES",
+                onClick = { changeChip("FAVORITES") },
+                modifier = Modifier.height(34.dp),
+                leadingIcon = {
+                    Icon(
+                        Icons.Default.Favorite,
+                        contentDescription = null,
+                        tint = if (selectedChip == "FAVORITES") Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                },
+                label = { Text("Favorites (${favoriteChannels.size})", fontSize = 12.sp, maxLines = 1) }
+            )
         }
 
         // 4. Compact Search Bar + Download Current Chip as M3U
@@ -661,6 +680,19 @@ fun HomeManagerScreen(
                 onAddPlaylist(it)
                 showAddDialog = false
             }
+        )
+    }
+
+    if (showCategoryDialog) {
+        CategoryPickerDialog(
+            totalChannels = allChannels.size,
+            categories = categoryCounts,
+            selectedChip = selectedChip,
+            onSelect = { chosen ->
+                changeChip(chosen)
+                showCategoryDialog = false
+            },
+            onDismiss = { showCategoryDialog = false }
         )
     }
 }
@@ -1390,8 +1422,132 @@ fun PlayerScreen(
 }
 
 // =========================================================================
-// ADD PLAYLIST DIALOG
+// DIALOGS: CATEGORY PICKER & ADD PLAYLIST
 // =========================================================================
+
+@Composable
+fun CategoryPickerDialog(
+    totalChannels: Int,
+    categories: List<Pair<String, Int>>,
+    selectedChip: String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var catSearch by remember { mutableStateOf("") }
+    val filtered = remember(categories, catSearch) {
+        if (catSearch.isBlank()) categories
+        else categories.filter { it.first.contains(catSearch, ignoreCase = true) }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Categories (${categories.size})", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(36.dp)
+                        .background(MaterialTheme.colorScheme.background, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(6.dp))
+                    BasicTextField(
+                        value = catSearch,
+                        onValueChange = { catSearch = it },
+                        singleLine = true,
+                        textStyle = LocalTextStyle.current.copy(color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp),
+                        modifier = Modifier.weight(1f),
+                        decorationBox = { inner ->
+                            if (catSearch.isEmpty()) {
+                                Text("Category search karein...", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f))
+                            }
+                            inner()
+                        }
+                    )
+                    if (catSearch.isNotEmpty()) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Clear",
+                            modifier = Modifier.size(16.dp).clickable { catSearch = "" }
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                    if (catSearch.isBlank()) {
+                        item {
+                            val isAll = selectedChip == "ALL"
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        if (isAll) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                        else Color.Transparent,
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { onSelect("ALL") }
+                                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "All Channels",
+                                    fontWeight = if (isAll) FontWeight.Bold else FontWeight.Medium,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text("$totalChannels", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                                if (isAll) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(Icons.Default.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                            HorizontalDivider(thickness = 0.5.dp)
+                        }
+                    }
+
+                    items(filtered) { (catName, count) ->
+                        val isSel = selectedChip == catName
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (isSel) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                    else Color.Transparent,
+                                    RoundedCornerShape(6.dp)
+                                )
+                                .clickable { onSelect(catName) }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = catName,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text("$count", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                            if (isSel) {
+                                Spacer(Modifier.width(6.dp))
+                                Icon(Icons.Default.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                        HorizontalDivider(thickness = 0.4.dp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Band karein") }
+        }
+    )
+}
 
 @Composable
 fun AddPlaylistDialog(
@@ -1809,7 +1965,6 @@ fun parseM3u(content: String): List<Channel> {
             var ua = currentUserAgent
             var ref = currentReferer
 
-            // Support pipe syntax: https://stream.m3u8|User-Agent=...&Referer=...
             if (line.contains("|")) {
                 cleanUrl = line.substringBefore("|").trim()
                 val paramsPart = line.substringAfter("|")
